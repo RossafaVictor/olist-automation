@@ -51,10 +51,27 @@ function naTelaDeLogin(url) {
 // input oculto cf-turnstile-response com um token. Sem esse token o botão
 // Entrar não submete — foi exatamente o que travou a automação a partir de
 // 15/12/2026. Espera o auto-resolve e, se não vier, tenta o clique real.
+// O iframe do Turnstile fica dentro de um shadow root, fora do alcance de um
+// seletor 'iframe[src*=...]'. O que sempre existe no light DOM é o container
+// (.cf-turnstile / [data-sitekey]) e o input oculto cf-turnstile-response.
+const SELETOR_TURNSTILE = '.cf-turnstile, [data-sitekey], div:has(> input[name="cf-turnstile-response"])';
+
+async function localizarTurnstile(page) {
+  for (const sel of [SELETOR_TURNSTILE, 'iframe[src*="challenges.cloudflare.com"]']) {
+    const loc = page.locator(sel).first();
+    if (await loc.count().catch(() => 0)) return loc;
+  }
+  const input = page.locator('input[name="cf-turnstile-response"]').first();
+  if (await input.count().catch(() => 0)) return input;
+  return null;
+}
+
 async function resolverTurnstile(page) {
-  const iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first();
-  const presente = await iframe.count().catch(() => 0);
-  if (!presente) return 'ausente';
+  const iframe = await localizarTurnstile(page);
+  if (!iframe) {
+    console.log('[INFO] Nenhum widget Turnstile na página.');
+    return 'ausente';
+  }
 
   const temToken = () => page.waitForFunction(() => {
     const el = document.querySelector('[name="cf-turnstile-response"]');
@@ -70,7 +87,13 @@ async function resolverTurnstile(page) {
   // Não passou sozinho: clica no checkbox com mouse real (coordenadas do
   // iframe). Clique sintético dentro do frame é detectado pela Cloudflare.
   console.log('[AVISO] Turnstile não passou sozinho. Tentando o clique no checkbox...');
-  const box = await iframe.boundingBox().catch(() => null);
+  let box = await iframe.boundingBox().catch(() => null);
+  if (!box || box.width < 20) {
+    // input oculto não tem área clicável: usa o container visível mais próximo
+    box = await page.locator('.cf-turnstile, [data-sitekey]').first()
+      .boundingBox().catch(() => null);
+  }
+  console.log('[INFO] Área do widget:', box ? `${Math.round(box.x)},${Math.round(box.y)} ${Math.round(box.width)}x${Math.round(box.height)}` : 'não localizada');
   if (box) {
     await page.mouse.move(box.x + box.width / 2, box.y + box.height + 60, { steps: 15 });
     await page.waitForTimeout(220 + Math.random() * 300);
@@ -151,8 +174,7 @@ async function fazerLogin(page) {
     console.log('[INFO] Login realizado. URL atual:', page.url());
     return;
   }
-  const bloqueadoPorCaptcha = await page
-    .locator('iframe[src*="challenges.cloudflare.com"]').count().catch(() => 0);
+  const bloqueadoPorCaptcha = await localizarTurnstile(page);
   if (bloqueadoPorCaptcha) {
     throw new Error(
       `Não foi possível fazer login após ${TENTATIVAS_LOGIN} tentativas: a Cloudflare ` +
