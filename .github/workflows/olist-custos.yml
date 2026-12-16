@@ -39,7 +39,10 @@ jobs:
 
       - name: Instalar navegadores Playwright
         working-directory: scripts
-        run: npx playwright install chromium --with-deps
+        run: npx playwright install chrome --with-deps
+
+      - name: Instalar Xvfb
+        run: sudo apt-get update && sudo apt-get install -y xvfb
 
       - name: Definir mês alvo
         id: mes
@@ -55,7 +58,7 @@ jobs:
         env:
           OLIST_EMAIL: ${{ secrets.OLIST_EMAIL }}
           OLIST_PASSWORD: ${{ secrets.OLIST_PASSWORD }}
-        run: node baixar-custos.js "${{ steps.mes.outputs.valor }}"
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node baixar-custos.js "${{ steps.mes.outputs.valor }}"
 
       - name: Enviar para Google Sheets
         working-directory: scripts

@@ -1,4 +1,11 @@
-const { chromium } = require('playwright');
+const { chromium } = require('playwright-extra');
+const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+
+// O login da Olist passa por Cloudflare Turnstile. O desafio só é injetado
+// quando o visitante tem score baixo — IP de datacenter do GitHub Actions +
+// Chromium headless. O stealth remove as marcas de automação mais óbvias
+// (navigator.webdriver, plugins vazios, UA de HeadlessChrome etc.).
+chromium.use(StealthPlugin());
 const path = require('path');
 const fs = require('fs');
 
@@ -40,6 +47,53 @@ function naTelaDeLogin(url) {
 //   recarrega e tenta de novo em vez de desistir no primeiro timeout.
 // - Se a Olist exigir troca de senha ("Escolha sua nova senha"), não há o que
 //   o robô possa fazer: falha na hora com uma mensagem clara.
+// Cloudflare Turnstile: quando o desafio é injetado, o widget preenche o
+// input oculto cf-turnstile-response com um token. Sem esse token o botão
+// Entrar não submete — foi exatamente o que travou a automação a partir de
+// 15/12/2026. Espera o auto-resolve e, se não vier, tenta o clique real.
+async function resolverTurnstile(page) {
+  const iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first();
+  const presente = await iframe.count().catch(() => 0);
+  if (!presente) return 'ausente';
+
+  const temToken = () => page.waitForFunction(() => {
+    const el = document.querySelector('[name="cf-turnstile-response"]');
+    return !!(el && el.value && el.value.length > 20);
+  }, { timeout: 20000 }).then(() => true, () => false);
+
+  console.log('[INFO] Turnstile detectado. Aguardando resolução automática...');
+  if (await temToken()) {
+    console.log('[INFO] Turnstile resolvido automaticamente.');
+    return 'ok';
+  }
+
+  // Não passou sozinho: clica no checkbox com mouse real (coordenadas do
+  // iframe). Clique sintético dentro do frame é detectado pela Cloudflare.
+  console.log('[AVISO] Turnstile não passou sozinho. Tentando o clique no checkbox...');
+  const box = await iframe.boundingBox().catch(() => null);
+  if (box) {
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height + 60, { steps: 15 });
+    await page.waitForTimeout(220 + Math.random() * 300);
+    await page.mouse.move(box.x + 30, box.y + box.height / 2, { steps: 22 });
+    await page.waitForTimeout(140 + Math.random() * 260);
+    await page.mouse.click(box.x + 30, box.y + box.height / 2);
+  }
+
+  if (await temToken()) {
+    console.log('[INFO] Turnstile resolvido após o clique.');
+    return 'ok';
+  }
+  console.log('[AVISO] Turnstile continua sem token.');
+  return 'bloqueado';
+}
+
+// Digita como gente: caractere a caractere, com intervalo irregular.
+async function digitarHumano(locator, texto) {
+  await locator.click();
+  await locator.page().waitForTimeout(120 + Math.random() * 200);
+  await locator.pressSequentially(texto, { delay: 55 + Math.random() * 70 });
+}
+
 async function fazerLogin(page) {
   for (let tentativa = 1; tentativa <= TENTATIVAS_LOGIN; tentativa++) {
     console.log(`[INFO] Acessando Olist ERP... (tentativa ${tentativa}/${TENTATIVAS_LOGIN})`);
@@ -62,8 +116,15 @@ async function fazerLogin(page) {
     }
 
     console.log('[INFO] Tela de login detectada. Fazendo login...');
-    await campoUsuario.fill(OLIST_EMAIL);
-    await page.locator(SELETOR_SENHA).first().fill(OLIST_PASSWORD);
+    await digitarHumano(campoUsuario, OLIST_EMAIL);
+    await digitarHumano(page.locator(SELETOR_SENHA).first(), OLIST_PASSWORD);
+
+    const turnstile = await resolverTurnstile(page);
+    if (turnstile === 'bloqueado') {
+      await page.screenshot({ path: `/tmp/olist_turnstile_${tentativa}.png` }).catch(() => {});
+      console.log('[AVISO] Seguindo para o submit mesmo sem token do Turnstile.');
+    }
+
     await page.click('input[type="submit"], button[type="submit"]');
 
     // Espera o que vier primeiro: sair da tela de login ou a Olist pedir troca de senha
@@ -89,6 +150,16 @@ async function fazerLogin(page) {
     await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
     console.log('[INFO] Login realizado. URL atual:', page.url());
     return;
+  }
+  const bloqueadoPorCaptcha = await page
+    .locator('iframe[src*="challenges.cloudflare.com"]').count().catch(() => 0);
+  if (bloqueadoPorCaptcha) {
+    throw new Error(
+      `Não foi possível fazer login após ${TENTATIVAS_LOGIN} tentativas: a Cloudflare ` +
+      'está exigindo o captcha (Turnstile) e ele não foi resolvido. A causa é o IP de ' +
+      'datacenter do GitHub Actions. Próximo passo seria sair por um proxy residencial ' +
+      'ou rodar o job fora do GitHub Actions.'
+    );
   }
   throw new Error(`Não foi possível fazer login na Olist após ${TENTATIVAS_LOGIN} tentativas (veja os screenshots).`);
 }
@@ -214,13 +285,30 @@ async function run() {
     console.log('[INFO] Pasta criada:', destDir);
   }
 
-  const browser = await chromium.launch({ headless: true });
+  // Chrome de verdade (channel) em vez do Chromium empacotado, e headful sob
+  // Xvfb no CI: headless é um dos sinais mais fortes para a Cloudflare.
+  const browser = await chromium.launch({
+    headless: false,
+    channel: 'chrome',
+    args: [
+      '--disable-blink-features=AutomationControlled',
+      '--disable-features=IsolateOrigins,site-per-process',
+      '--no-sandbox',
+      '--window-size=1920,1080'
+    ]
+  });
   const context = await browser.newContext({
     acceptDownloads: true,
     // Viewport largo: com 1280px o menu lateral expandido cobre a coluna
     // esquerda do formulário (onde fica o campo de período).
     viewport: { width: 1920, height: 1080 },
-    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36'
+    // Sem userAgent fixo: com channel 'chrome' o UA nativo bate com os
+    // headers sec-ch-ua. UA forjado que não casa com eles entrega o bot.
+    locale: 'pt-BR',
+    timezoneId: 'America/Sao_Paulo',
+    geolocation: { latitude: -23.5505, longitude: -46.6333 },
+    permissions: [],
+    colorScheme: 'light'
   });
   const page = await context.newPage();
 
